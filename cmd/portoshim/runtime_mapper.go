@@ -1001,7 +1001,8 @@ func convertToCNILabels(id string, config *v1.PodSandboxConfig) map[string]strin
 	}
 }
 
-func (m *PortoshimRuntimeMapper) preparePodNetwork(ctx context.Context, podSpec *pb.TContainerSpec, cfg *v1.PodSandboxConfig) error {
+func (m *PortoshimRuntimeMapper) preparePodNetwork(ctx context.Context, podSpec *pb.TContainerSpec, cfg *v1.PodSandboxConfig) (func(context.Context) error, error) {
+	var cleanup func(context.Context) error
 	// TODO support tunneling as well
 	/* Cfg: []*pb.TContainerNetOption{
 		&pb.TContainerNetOption{
@@ -1024,11 +1025,11 @@ func (m *PortoshimRuntimeMapper) preparePodNetwork(ctx context.Context, podSpec 
 	id := podSpec.GetName()
 
 	if nsOpts := cfg.GetLinux().GetSecurityContext().GetNamespaceOptions(); nsOpts == nil || nsOpts.GetNetwork() == v1.NamespaceMode_NODE {
-		return nil
+		return cleanup, nil
 	}
 
 	if m.netPlugin == nil {
-		return fmt.Errorf("cni wasn't initialized")
+		return cleanup, fmt.Errorf("cni wasn't initialized")
 	}
 
 	opts := make([]cni.Opt, 0)
@@ -1040,7 +1041,7 @@ func (m *PortoshimRuntimeMapper) preparePodNetwork(ctx context.Context, podSpec 
 
 	DebugLog(ctx, "opts: %+v", opts)
 	if err := m.netPlugin.Load(opts...); err != nil {
-		return fmt.Errorf("failed to load cni configuration: %v", err)
+		return cleanup, fmt.Errorf("failed to load cni configuration: %v", err)
 	}
 
 	traceNetworks(ctx, m.netPlugin.GetConfig().Networks)
@@ -1049,13 +1050,13 @@ func (m *PortoshimRuntimeMapper) preparePodNetwork(ctx context.Context, podSpec 
 	if len(Cfg.Porto.ParentContainer) == 0 || Cfg.CNI.NetType == "netns" {
 		netnsPath, err := netns.NewNetNS(Cfg.CNI.NetnsDir)
 		if err != nil {
-			return fmt.Errorf("Failed to create network namespace, pod %s: %w", id, err)
+			return cleanup, fmt.Errorf("Failed to create network namespace, pod %s: %w", id, err)
 		}
 		netnsPathStr = netnsPath.GetPath()
 	} else {
 		randBytes := make([]byte, 8)
 		if _, err := rand.Read(randBytes); err != nil {
-			return fmt.Errorf("Failed to generate net ns id %v", err)
+			return cleanup, fmt.Errorf("Failed to generate net ns id %v", err)
 		}
 		randomSuffix := hex.EncodeToString(randBytes)
 		netnsPathStr = filepath.Join(Cfg.CNI.NetnsDir, "cni-"+randomSuffix)
@@ -1068,10 +1069,22 @@ func (m *PortoshimRuntimeMapper) preparePodNetwork(ctx context.Context, podSpec 
 		cni.WithLabels(convertToCNILabels(portoid, cfg)),
 	}
 
+	// ADD may allocate resources even when it fails. Capture its exact arguments
+	// before calling it: rollback must not depend on a successful Porto update.
+	cleanup = func(cleanupCtx context.Context) error {
+		if err := m.netPlugin.Remove(cleanupCtx, portoid, netnsPathStr, cniNSOpts...); err != nil {
+			return fmt.Errorf("remove pod network %s (%s): %w", portoid, netnsPathStr, err)
+		}
+		if len(Cfg.Porto.ParentContainer) == 0 || Cfg.CNI.NetType == "netns" {
+			return netns.LoadNetNS(netnsPathStr).Remove()
+		}
+		return nil
+	}
+
 	result, err := m.netPlugin.Setup(ctx, portoid, netnsPathStr, cniNSOpts...)
 	if err != nil {
 		DebugLog(ctx, "Failed to setup: %v", portoid)
-		return err
+		return cleanup, err
 	}
 
 	resultJson, _ := json.Marshal(result)
@@ -1147,7 +1160,7 @@ func (m *PortoshimRuntimeMapper) preparePodNetwork(ctx context.Context, podSpec 
 			}
 		}
 	}
-	return nil
+	return cleanup, nil
 }
 
 func prepareContainerDevices(containerSpec *pb.TContainerSpec, devices []*v1.Device) {
@@ -1208,7 +1221,7 @@ func removePortoPrefix(ctx context.Context, id string) string {
 	return id
 }
 
-func (m *PortoshimRuntimeMapper) RunPodSandbox(ctx context.Context, req *v1.RunPodSandboxRequest) (*v1.RunPodSandboxResponse, error) {
+func (m *PortoshimRuntimeMapper) RunPodSandbox(ctx context.Context, req *v1.RunPodSandboxRequest) (resp *v1.RunPodSandboxResponse, retErr error) {
 	id := createID(req.GetConfig().GetMetadata().GetName())
 	pc := getPortoClient(ctx)
 	portoid := *addPortoPrefix(ctx, &id)
@@ -1281,14 +1294,45 @@ func (m *PortoshimRuntimeMapper) RunPodSandbox(ctx context.Context, req *v1.RunP
 	// root
 	DebugLog(ctx, "prepare pod root: %s %s", portoid, Cfg.Images.PauseImage)
 	if err := prepareRoot(ctx, podSpec, volumes, "", Cfg.Images.PauseImage); err != nil {
-		return nil, fmt.Errorf("%s: %v", getCurrentFuncName(), err)
+		return nil, fmt.Errorf("%s: %w", getCurrentFuncName(), err)
 	}
+
+	rootPath := podSpec.GetRoot()
+	var cleanupErr error
+	defer func() {
+		if retErr == nil || cleanupErr != nil {
+			return
+		}
+		// prepareRoot created only the mount-point directory. Porto owns the
+		// volume, and rolls it back itself when CreateFromSpec rejects the spec.
+		// Use rmdir, not recursive removal: a lost Porto reply may leave a
+		// mounted rootfs which must never be traversed during local cleanup.
+		if err := os.Remove(rootPath); err != nil && !os.IsNotExist(err) {
+			retErr = errors.Join(retErr, fmt.Errorf("remove pod root %s: %w", rootPath, err))
+		}
+	}()
 
 	// create pod and rootfs
 	DebugLog(ctx, "create pod from spec: %+v", portoid)
 	if err = pc.CreateFromSpec(podSpec, *volumes, false); err != nil {
-		return nil, fmt.Errorf("%s: %v", getCurrentFuncName(), err)
+		return nil, fmt.Errorf("CreateFromSpec for pod %s: %w", id, err)
 	}
+
+	defer func() {
+		if retErr == nil || cleanupErr != nil {
+			return
+		}
+		// Destroy releases the Porto-owned volume before the root directory
+		// cleanup below. Do not call the CRI removal path during rollback.
+		if err := pc.Destroy(portoid); err != nil {
+			var portoErr *porto.PortoError
+			if errors.As(err, &portoErr) && portoErr.Code == pb.EError_ContainerDoesNotExist {
+				return // Porto already released the container; still remove its directory.
+			}
+			cleanupErr = err
+			retErr = errors.Join(retErr, fmt.Errorf("destroy failed pod sandbox %s: %w", id, err))
+		}
+	}()
 
 	// spec reinitialization for UpdateFromSpec
 	podSpec = &pb.TContainerSpec{
@@ -1303,16 +1347,30 @@ func (m *PortoshimRuntimeMapper) RunPodSandbox(ctx context.Context, req *v1.RunP
 	// command + args
 	DebugLog(ctx, "prepare pod command: cmd=%+v", image.GetConfig().GetCmd())
 	if err = prepareCommand(ctx, podSpec, []string{}, []string{}, image.GetConfig().GetCmd(), false); err != nil {
-		_ = pc.Destroy(portoid)
-		return nil, fmt.Errorf("%s: %v", getCurrentFuncName(), err)
+		return nil, fmt.Errorf("%s: %w", getCurrentFuncName(), err)
 	}
 
 	// network
 	DebugLog(ctx, "prepare pod network: %+v", req.GetConfig())
-	if err = m.preparePodNetwork(ctx, podSpec, req.GetConfig()); err != nil {
+	cleanupNetwork, err := m.preparePodNetwork(ctx, podSpec, req.GetConfig())
+	if cleanupNetwork != nil {
+		defer func() {
+			if retErr == nil || cleanupErr != nil {
+				return
+			}
+			// Rollback must also work after cancellation of the CRI request.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			if err := cleanupNetwork(cleanupCtx); err != nil {
+				// Preserve the container/root if a critical cleanup failed.
+				cleanupErr = err
+				retErr = errors.Join(retErr, err)
+			}
+		}()
+	}
+	if err != nil {
 		DebugLog(ctx, "failed to preparePodNetwork: %v", err)
-		_ = pc.Destroy(portoid)
-		return nil, fmt.Errorf("%s: %v", getCurrentFuncName(), err)
+		return nil, fmt.Errorf("%s: %w", getCurrentFuncName(), err)
 	}
 
 	// set network, command and environment variables
@@ -1321,8 +1379,19 @@ func (m *PortoshimRuntimeMapper) RunPodSandbox(ctx context.Context, req *v1.RunP
 	DebugLog(ctx, "podspec: %v", string(podSpecJson))
 	if err = pc.UpdateFromSpec(podSpec, true); err != nil {
 		DebugLog(ctx, "Failed to UpdateFromSpec %v", err)
-		_ = pc.Destroy(portoid)
-		return nil, fmt.Errorf("%s: %v", getCurrentFuncName(), err)
+		startErr := fmt.Errorf("UpdateFromSpec for pod %s: %w", id, err)
+		var portoErr *porto.PortoError
+		if !errors.As(err, &portoErr) {
+			// A transport error may mean Start succeeded but its reply was
+			// lost. Confirm the task is stopped before removing its network.
+			if stopErr := pc.StopTimeout(portoid, 0); stopErr != nil {
+				if !errors.As(stopErr, &portoErr) || portoErr.Code != pb.EError_ContainerDoesNotExist {
+					cleanupErr = stopErr
+					return nil, errors.Join(startErr, fmt.Errorf("stop uncertain pod sandbox %s: %w", id, stopErr))
+				}
+			}
+		}
+		return nil, startErr
 	}
 
 	return &v1.RunPodSandboxResponse{
